@@ -58,7 +58,13 @@ var CAMPAIGN_HEADERS = [
   // the "Location options" presence settings. Built by
   // fetchCampaignGeoTargeting(); the Campaigns page renders it in the Geo modal.
   // '' = the fetch failed this run (Laravel keeps the previous value).
-  'campaign_geo_targeting'
+  'campaign_geo_targeting',
+  // Budget shape as JSON — {period} for a daily budget, plus {total, start,
+  // end} for a campaign total budget (period CUSTOM_PERIOD), whose money sits
+  // on total_amount_micros and leaves `daily_budget` at 0. Built by
+  // fetchCampaignBudgets(); Laravel derives the daily equivalent from it.
+  // '' = the fetch failed this run (Laravel keeps the previous value).
+  'campaign_budget'
 ];
 
 var CAMPAIGN_KEY_COLS = ['account_id', 'campaign_id', 'date'];
@@ -146,6 +152,7 @@ function runReports(ss) {
     geoTargeting: fetchCampaignGeoTargeting(),
     conversionGoals: fetchCampaignConversionGoals(),
     avgTargetCpa: fetchCampaignAvgTargetCpa(dateRange),
+    budgets:      fetchCampaignBudgets(),
     runTimestamp: new Date().toISOString()
   };
 
@@ -726,6 +733,65 @@ function fetchCampaignAvgTargetCpa(dateRange) {
   }
 }
 
+// Resolve each campaign's budget shape → { campaignId: JSON cell }.
+// collectCampaigns reads campaign_budget.amount_micros, the DAILY amount. A
+// campaign total budget (Ads UI: one budget for the campaign's whole run) is
+// period CUSTOM_PERIOD: amount_micros is unset and the money sits on
+// total_amount_micros, spent across the campaign's start..end dates. Without
+// this the sheet reported such a campaign at 0 and every `daily_budget_usd >
+// 100` gate in Laravel dropped it.
+//
+// API v23 replaced campaign.start_date / end_date with start_date_time /
+// end_date_time ('yyyy-MM-dd HH:mm:ss'). Which pair AdsApp.search accepts
+// depends on the API version scripts run on, so try the new pair, then the old,
+// then none (Laravel keeps the stored dates). Kept out of collectCampaigns'
+// query on purpose: a rejected field here must not cost the whole Campaigns
+// tab. null = every attempt failed → cells '' → Laravel keeps stored values.
+var BUDGET_DATE_FIELDS = [
+  { gaql: ['start_date_time', 'end_date_time'], js: ['startDateTime', 'endDateTime'] },
+  { gaql: ['start_date', 'end_date'],           js: ['startDate', 'endDate'] },
+  null
+];
+
+function fetchCampaignBudgets() {
+  for (var i = 0; i < BUDGET_DATE_FIELDS.length; i++) {
+    var f = BUDGET_DATE_FIELDS[i];
+    try {
+      var query =
+        'SELECT campaign.id, campaign_budget.period, campaign_budget.total_amount_micros' +
+        (f ? ', campaign.' + f.gaql[0] + ', campaign.' + f.gaql[1] : '') +
+        ' FROM campaign';
+
+      var out = {};
+      var it = AdsApp.search(query);
+      while (it.hasNext()) {
+        var r = it.next();
+        var b = r.campaignBudget || {};
+        var period = normEnumToken(b.period);
+        if (period === '') continue;
+        var cell = { period: period };
+        if (period === 'CUSTOM_PERIOD') {
+          var total = Number(b.totalAmountMicros || 0) / 1e6;
+          if (total > 0) cell.total = total;
+          if (f) {
+            var start = String(r.campaign[f.js[0]] || '').slice(0, 10);
+            var end = String(r.campaign[f.js[1]] || '').slice(0, 10);
+            if (start) cell.start = start;
+            if (end) cell.end = end;
+          }
+        }
+        out[String(r.campaign.id)] = JSON.stringify(cell);
+      }
+      Logger.log('Campaign budgets resolved: ' + Object.keys(out).length + ' campaigns' +
+        (f ? ' (dates: ' + f.gaql[0] + ')' : ' (no dates)'));
+      return out;
+    } catch (e) {
+      Logger.log('fetchCampaignBudgets (' + (f ? f.gaql[0] : 'no dates') + ') failed: ' + e);
+    }
+  }
+  return null;
+}
+
 function collectCampaigns(ctx) {
   var query =
     'SELECT ' +
@@ -810,7 +876,8 @@ function collectCampaigns(ctx) {
       // Window-aggregated avg target CPA (same value on every day-row for a
       // campaign; the Laravel sync collapses to one parent row per campaign).
       ctx.avgTargetCpa[r.campaign.id] || '',
-      geoTargetingCell(ctx.geoTargeting, r.campaign.id)
+      geoTargetingCell(ctx.geoTargeting, r.campaign.id),
+      ctx.budgets ? (ctx.budgets[String(r.campaign.id)] || '') : ''
     ]);
   }
 
@@ -1034,6 +1101,7 @@ var TEXT_FORMATTED_COLUMNS = [
   'account_id', 'account_name', 'campaign_name', 'ad_group_name',
   'keyword', 'search_term', 'final_url', 'user_email',
   'primary_status_reasons', 'conversion_goals', 'campaign_geo_targeting',
+  'campaign_budget',
   'change_event_resource_name', 'changed_resource_name',
   'campaign_resource_name', 'ad_group_resource_name',
   'changed_fields_json', 'old_resource_json', 'new_resource_json'
