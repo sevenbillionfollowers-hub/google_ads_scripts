@@ -255,6 +255,16 @@ function fetchCampaignFinalUrls() {
   // blank would NULL the stored URL for every campaign in the account. Letting
   // the run die is the self-healing failure — the next hourly run re-pulls the
   // whole campaign window and the Sheet keeps its previous, correct values.
+  //
+  // Performance Max campaigns have no ad groups and no ads, so the ad scan
+  // never sees them. Their URLs live on asset_group.final_urls, read by a
+  // second scan below under the same pick rule. An ad URL always wins, so
+  // every campaign the ad scan covers keeps exactly the URL that scan gave it.
+  //
+  // The asset scan IS wrapped, unlike the ad scan. Its failure blanks only the
+  // Performance Max URLs for one run, and the sync keeps the matched site link
+  // through a blank, so that is harmless downstream. A throw would instead
+  // cost the account its whole report over a column only those campaigns use.
   {
     var query =
       'SELECT ' +
@@ -289,8 +299,48 @@ function fetchCampaignFinalUrls() {
       }
     }
 
+    var assetQuery =
+      'SELECT ' +
+        'campaign.id, ' +
+        'campaign.status, ' +
+        'asset_group.id, ' +
+        'asset_group.status, ' +
+        'asset_group.final_urls ' +
+      'FROM asset_group ' +
+      "WHERE asset_group.status IN ('ENABLED', 'PAUSED') " +
+        "AND campaign.status IN ('ENABLED', 'PAUSED') " +
+      'ORDER BY campaign.id, asset_group.id';
+
+    var assetBest = {};
+    try {
+      var assetIter = AdsApp.search(assetQuery);
+      while (assetIter.hasNext()) {
+        var a = assetIter.next();
+        var assetUrls = (a.assetGroup && a.assetGroup.finalUrls) || [];
+        if (assetUrls.length === 0) continue;
+
+        var acid = a.campaign.id;
+        var assetEnabled =
+          a.assetGroup.status === 'ENABLED' &&
+          a.campaign.status === 'ENABLED';
+
+        var acur = assetBest[acid];
+        if (!acur || (assetEnabled && !acur.enabled)) {
+          assetBest[acid] = { url: assetUrls[0], enabled: assetEnabled };
+        }
+      }
+    } catch (e) {
+      // A scan that died midway may hold a paused group's URL for the campaign
+      // it stopped in, so the whole partial result is dropped.
+      Logger.log('fetchCampaignFinalUrls: asset_group scan failed (leaving Performance Max final_url blank): ' + e);
+      assetBest = {};
+    }
+
     var urls = {};
     for (var c in best) if (best.hasOwnProperty(c)) urls[c] = best[c].url;
+    for (var ac in assetBest) {
+      if (assetBest.hasOwnProperty(ac) && !urls.hasOwnProperty(ac)) urls[ac] = assetBest[ac].url;
+    }
     return urls;
   }
 }
