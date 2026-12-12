@@ -29,6 +29,14 @@ var RETENTION_DAYS = 21;
 // query and the WHERE filter is mandatory (the API rejects unbounded scans).
 var CHANGE_EVENT_LIMIT = 10000;
 
+// Performance Max search terms (collectPmaxSearchTerms) are capped per account
+// per run, clicked terms first. A PMax campaign can serve a very long tail of
+// one-impression terms, and the SearchTerms tab is already most of the sheet:
+// every account's write phase scans it under the fleet-wide lock, and the
+// Laravel sync refuses the whole tab past its MAX_ROWS_PER_TAB. Neither may be
+// reachable from one campaign's tail.
+var PMAX_SEARCH_TERM_LIMIT = 1000;
+
 var CAMPAIGN_HEADERS = [
   'date', 'account_name', 'account_id', 'campaign_id', 'campaign_name',
   'status', 'channel_type', 'final_url',
@@ -987,6 +995,90 @@ function collectSearchTerms(ctx) {
   }
 
   Logger.log('Search-term rows collected: ' + rows.length);
+
+  var pmaxRows = collectPmaxSearchTerms(ctx);
+  for (var p = 0; p < pmaxRows.length; p++) {
+    rows.push(pmaxRows[p]);
+  }
+  return rows;
+}
+
+function collectPmaxSearchTerms(ctx) {
+  // search_term_view is ad-group level and a Performance Max campaign has no
+  // ad groups, so the query above never returns a PMax row. PMax terms are on
+  // campaign_search_term_view. Two rules for this query:
+  //   - NO keyword segment. Selecting one drops the PMax rows from the result.
+  //   - PMax campaigns only. Search campaigns are already read above, per ad
+  //     group; reading them here as well would count their terms twice.
+  // The rows go to the same tab with an empty ad_group_name and keyword. The
+  // Laravel sync keys a term on (campaign, ad_group_name, search_term), so
+  // that is one row per term per campaign.
+  //
+  // The ORDER BY makes the LIMIT keep every clicked term before any
+  // impression-only one, and keeps the cut stable from run to run (a cut that
+  // moved would append a different tail to the sheet every hour).
+  var query =
+    'SELECT ' +
+      'segments.date, ' +
+      'campaign.id, ' +
+      'campaign.name, ' +
+      'campaign_search_term_view.search_term, ' +
+      'metrics.impressions, ' +
+      'metrics.clicks, ' +
+      'metrics.cost_micros, ' +
+      'metrics.ctr, ' +
+      'metrics.average_cpc, ' +
+      'metrics.conversions, ' +
+      'metrics.conversions_value ' +
+    'FROM campaign_search_term_view ' +
+    "WHERE segments.date BETWEEN '" + ctx.dateRange.start + "' AND '" + ctx.dateRange.end + "' " +
+      "AND campaign.advertising_channel_type = 'PERFORMANCE_MAX' " +
+    'ORDER BY metrics.clicks DESC, metrics.impressions DESC, ' +
+      'campaign_search_term_view.search_term ASC, segments.date DESC ' +
+    'LIMIT ' + PMAX_SEARCH_TERM_LIMIT;
+
+  // Fail soft, unlike the query above: these rows are an addition, and a throw
+  // in the collect phase aborts the whole run — the Campaigns tab with it. A
+  // half-read result is dropped rather than written; the next run re-reads the
+  // whole window.
+  var rows = [];
+  try {
+    var iter = AdsApp.search(query);
+    while (iter.hasNext()) {
+      var r = iter.next();
+      var term = (r.campaignSearchTermView && r.campaignSearchTermView.searchTerm) || '';
+      if (term === '') continue;
+
+      rows.push([
+        r.segments.date,
+        ctx.accountName,
+        ctx.accountId,
+        r.campaign.id,
+        r.campaign.name,
+        '',
+        '',
+        term,
+        Number(r.metrics.impressions || 0),
+        Number(r.metrics.clicks || 0),
+        Number(r.metrics.costMicros || 0) / 1e6,
+        Number(r.metrics.ctr || 0),
+        Number(r.metrics.averageCpc || 0) / 1e6,
+        Number(r.metrics.conversions || 0),
+        Number(r.metrics.conversionsValue || 0),
+        ctx.currencyCode,
+        ctx.runTimestamp
+      ]);
+    }
+  } catch (e) {
+    Logger.log('Performance Max search terms skipped this run: ' + e);
+    return [];
+  }
+
+  Logger.log('Performance Max search-term rows collected: ' + rows.length);
+  if (rows.length >= PMAX_SEARCH_TERM_LIMIT) {
+    Logger.log('campaign_search_term_view LIMIT ' + PMAX_SEARCH_TERM_LIMIT +
+      ' reached — the lowest-traffic terms of this window are not written');
+  }
   return rows;
 }
 
